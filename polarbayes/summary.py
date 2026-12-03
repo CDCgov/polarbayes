@@ -1,6 +1,7 @@
 """Composable point estimates and probability intervals for sampled draws."""
 
 from collections.abc import Mapping, Sequence
+from math import prod
 from numbers import Integral, Real
 
 import arviz_base as az
@@ -222,7 +223,7 @@ def _interval_rows(values, method, probs, bw, max_modes):
 
 def _native_intervals(value, method, probs, skipna, estimate=None, point=None):
     clean, valid = _native_sample(value, skipna)
-    rows = []
+    lowers, uppers = [], []
     for prob in probs:
         if method == "qi":
             lower = clean.quantile((1 - prob) / 2, interpolation="linear")
@@ -233,25 +234,31 @@ def _native_intervals(value, method, probs, skipna, estimate=None, point=None):
         else:
             lower = pl.lit(float("-inf"))
             upper = clean.quantile(prob, interpolation="linear")
-        fields = {
-            "lower": pl.when(valid)
-            .then(lower)
-            .otherwise(None)
-            .cast(pl.Float64),
-            "upper": pl.when(valid)
-            .then(upper)
-            .otherwise(None)
-            .cast(pl.Float64),
-            "prob": pl.lit(prob, dtype=pl.Float64),
-            "component": pl.lit(0, dtype=pl.Int64),
-            "interval": pl.lit(method),
-        }
-        schema = _INTERVAL_SCHEMA
-        if point is not None:
-            fields.update(estimate=estimate, point=pl.lit(point))
-            schema = _SUMMARY_SCHEMA
-        rows.append(pl.struct([fields[name].alias(name) for name in schema]))
-    return pl.concat_list(rows)
+        lowers.append(
+            pl.when(valid).then(lower).otherwise(None).cast(pl.Float64)
+        )
+        uppers.append(
+            pl.when(valid).then(upper).otherwise(None).cast(pl.Float64)
+        )
+    # Pack each aggregation once, then construct the output rows within the
+    # list. Repeating the estimate expression in each struct reruns mode's UDF.
+    offset = int(point is not None)
+    count = len(probs)
+    values = ([estimate] if offset else []) + lowers + uppers
+    fields = {
+        "lower": pl.element().slice(offset, count),
+        "upper": pl.element().slice(offset + count, count),
+        "prob": pl.lit(pl.Series(probs, dtype=pl.Float64)),
+        "component": pl.lit(0, dtype=pl.Int64),
+        "interval": pl.lit(method),
+    }
+    schema = _INTERVAL_SCHEMA
+    if point is not None:
+        fields.update(estimate=pl.element().first(), point=pl.lit(point))
+        schema = _SUMMARY_SCHEMA
+    return pl.concat_list(values).list.eval(
+        pl.struct([fields[name].alias(name) for name in schema])
+    )
 
 
 def interval_summary(
@@ -455,12 +462,14 @@ def summarize_frame(
         bw=bw,
         max_modes=max_modes,
     ).alias(name)
+    lazy = data.lazy()
     result = (
-        data.group_by(keys, maintain_order=True).agg(expr)
+        lazy.group_by(keys, maintain_order=True).agg(expr)
         if keys
-        else data.select(expr)
+        else lazy.select(expr)
     )
-    return result.explode(name).unnest(name)
+    result = result.explode(name).unnest(name)
+    return result.collect() if isinstance(data, pl.DataFrame) else result
 
 
 def _summary_rows(values, point, interval, probs, skipna, bw, max_modes):
@@ -477,6 +486,68 @@ def _summary_rows(values, point, interval, probs, skipna, bw, max_modes):
     for row in rows:
         row.update(estimate=estimate, point=point)
     return rows
+
+
+def _quantile_frame(samples, point, interval, probs, skipna):
+    """Reduce all parameter slices together, preserving missing-sample rows."""
+    if samples.dtype.kind not in "biuf":
+        raise TypeError("summary values must be numeric or Boolean")
+    values = samples.astype(np.float64, copy=False)
+    missing = np.isnan(values)
+    valid = (~missing).any(axis=1)
+    if not skipna:
+        valid &= ~missing.any(axis=1)
+    count = len(probs)
+    estimates = np.full(len(values), np.nan)
+    lowers = np.full(
+        (len(values), count), -np.inf if interval == "ul" else np.nan
+    )
+    uppers = np.full(
+        (len(values), count), np.inf if interval == "ll" else np.nan
+    )
+    probabilities = np.asarray(probs)
+    # Exclude invalid slices before reducing: all-NaN and empty samples should
+    # produce nulls without triggering NumPy's empty-slice warnings.
+    if valid.any():
+        sample = values if valid.all() else values[valid]
+        if point == "mean":
+            reduce = np.nanmean if skipna else np.mean
+        else:
+            reduce = np.nanmedian if skipna else np.median
+        estimates[valid] = reduce(sample, axis=1)
+        quantile = np.nanquantile if skipna else np.quantile
+        if interval == "qi":
+            levels = np.concatenate(
+                ((1 - probabilities) / 2, (1 + probabilities) / 2)
+            )
+            bounds = quantile(sample, levels, axis=1)
+            lowers[valid] = bounds[:count].T
+            uppers[valid] = bounds[count:].T
+        elif interval == "ll":
+            lowers[valid] = quantile(sample, 1 - probabilities, axis=1).T
+        else:
+            uppers[valid] = quantile(sample, probabilities, axis=1).T
+    return (
+        pl.DataFrame(
+            {
+                "estimate": np.repeat(estimates, count),
+                "lower": lowers.ravel(),
+                "upper": uppers.ravel(),
+                "prob": np.tile(probabilities, len(values)),
+                "component": np.zeros(len(values) * count, dtype=np.int64),
+                "_valid": np.repeat(valid, count),
+            }
+        )
+        .lazy()
+        .with_columns(
+            pl.when(pl.col("_valid"))
+            .then(pl.col("estimate", "lower", "upper"))
+            .otherwise(None),
+            pl.lit(point).alias("point"),
+            pl.lit(interval).alias("interval"),
+        )
+        .select(*_SUMMARY_SCHEMA)
+    )
 
 
 def summarize_draws(
@@ -602,31 +673,40 @@ def summarize_draws(
                 coordinate_names.append(name)
         # Only this variable's sample axes are flattened. Reduction takes place
         # before any conversion to Polars, avoiding a Cartesian draw table.
-        samples = da.transpose(*remaining, *reduced).values
-        rows, indices = [], []
-        for index in np.ndindex(*(da.sizes[dim] for dim in remaining)):
-            summary = _summary_rows(
-                samples[index], point, interval, probs, skipna, bw, max_modes
-            )
-            rows.extend(summary)
-            indices.extend([index] * len(summary))
-        frame = pl.DataFrame(rows, schema=_SUMMARY_SCHEMA).with_columns(
-            pl.lit(str(variable)).alias("variable")
+        shape = tuple(da.sizes[dim] for dim in remaining)
+        samples = da.transpose(*remaining, *reduced).values.reshape(
+            prod(shape), prod(da.sizes[dim] for dim in reduced)
         )
+        if point in ("mean", "median") and interval in ("qi", "ll", "ul"):
+            frame = _quantile_frame(samples, point, interval, probs, skipna)
+            indices = np.repeat(np.arange(len(samples)), len(probs))
+        else:
+            rows, indices = [], []
+            for index, sample in enumerate(samples):
+                summary = _summary_rows(
+                    sample, point, interval, probs, skipna, bw, max_modes
+                )
+                rows.extend(summary)
+                indices.extend([index] * len(summary))
+            frame = pl.DataFrame(rows, schema=_SUMMARY_SCHEMA).lazy()
+        indices = np.asarray(indices, dtype=np.intp)
+        positions = np.unravel_index(indices, shape) if shape else ()
+        columns = [pl.lit(str(variable)).alias("variable")]
         for name, coord in coordinates.items():
-            axes = [remaining.index(dim) for dim in coord.dims]
-            coordinate_values = coord.values
-            values = np.asarray(
-                [
-                    coordinate_values[tuple(index[axis] for axis in axes)]
-                    for index in indices
-                ],
-                dtype=coord.dtype,
-            )
-            frame = frame.with_columns(pl.Series(name, values))
-        frames.append(frame)
+            if coord.dims:
+                values = coord.values[
+                    tuple(
+                        positions[remaining.index(dim)] for dim in coord.dims
+                    )
+                ]
+            else:
+                values = np.full(len(indices), coord.values, dtype=coord.dtype)
+            columns.append(pl.Series(name, values))
+        frames.append(frame.with_columns(columns))
     if not frames:
         return pl.DataFrame(schema={"variable": pl.String, **_SUMMARY_SCHEMA})
-    return pl.concat(frames, how="diagonal_relaxed").select(
-        "variable", *coordinate_names, *_SUMMARY_SCHEMA
+    return (
+        pl.concat(frames, how="diagonal_relaxed")
+        .select("variable", *coordinate_names, *_SUMMARY_SCHEMA)
+        .collect()
     )

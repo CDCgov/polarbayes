@@ -11,6 +11,7 @@ from arviz_stats.base import array_stats
 from polars.testing import assert_frame_equal
 
 import polarbayes as pb
+from polarbayes import summary
 
 POINTS = ["mean", "median", "mode"]
 INTERVALS = ["qi", "ll", "ul", "hdi", "hdci"]
@@ -594,3 +595,95 @@ def test_separate_column_expression_aggregations(point, interval):
         assert selected.height == 1
         assert grouped.height == 2
         assert selected.schema["x"] == selected.schema["y"]
+
+
+@pytest.mark.parametrize("interval", INTERVALS)
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("grouped", [False, True])
+def test_mode_runs_once_per_sample(monkeypatch, interval, lazy, grouped):
+    calls = []
+    original = summary._mode
+
+    def mode(values):
+        calls.append(values)
+        return original(values)
+
+    monkeypatch.setattr(summary, "_mode", mode)
+    frame = pl.DataFrame(
+        {"x": [0.0, 1.0, 2.0, 3.0], "g": [None, None, "a", "a"]}
+    )
+    data = frame.lazy() if lazy else frame
+    expr = pb.point_interval(
+        "x", point="mode", interval=interval, prob=[0.5, 0.8, 0.5]
+    ).alias("s")
+    result = data.group_by("g").agg(expr) if grouped else data.select(expr)
+    if lazy:
+        assert not calls
+        result = result.collect(engine="streaming")
+    assert len(calls) == (2 if grouped else 1)
+    assert result.height == (2 if grouped else 1)
+
+
+@pytest.mark.parametrize("point", ["mean", "median"])
+@pytest.mark.parametrize("interval", ["qi", "ll", "ul"])
+@pytest.mark.parametrize("skipna", [False, True])
+@pytest.mark.parametrize("draws", [0, 1, 7])
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_vectorized_draws_with_missing_and_reordered_axes(
+    point, interval, skipna, draws
+):
+    values = np.arange(3 * draws * 2 * 2, dtype=np.float32).reshape(
+        3, draws, 2, 2
+    )
+    if draws:
+        values[0, 0, 0, 0] = np.nan
+        values[1, :, 0, :] = np.nan
+        values[2, :, 1, :] = 3.5
+    data = xr.Dataset(
+        {"x": (("i", "draw", "j", "chain"), values)},
+        coords={
+            "i": [10, 20, 30],
+            "j": ["a", "b"],
+            "label": (("j", "i"), [["a1", "a2", "a3"], ["b1", "b2", "b3"]]),
+        },
+    )
+    options = {
+        "point": point,
+        "interval": interval,
+        "skipna": skipna,
+        "prob": [0.8, 0.5, 0.8, 1],
+    }
+    actual = pb.summarize_draws(data, **options)
+    expected = pl.concat(
+        [
+            pb.summarize_frame(
+                pl.DataFrame({"x": values[i, :, j, :].ravel()}),
+                value="x",
+                **options,
+            )
+            for i, j in np.ndindex(3, 2)
+        ]
+    )
+    assert_frame_equal(actual.select(FIELDS), expected)
+    assert actual["i"].to_list() == [10] * 8 + [20] * 8 + [30] * 8
+    assert actual["j"].to_list() == (["a"] * 4 + ["b"] * 4) * 3
+    assert actual["label"].to_list() == [
+        label
+        for label in ["a1", "b1", "a2", "b2", "a3", "b3"]
+        for _ in range(4)
+    ]
+
+
+@pytest.mark.parametrize("point,interval", list(product(POINTS, INTERVALS)))
+def test_direct_empty_parameter_dimension(point, interval):
+    data = xr.Dataset(
+        {"x": (("draw", "i"), np.empty((3, 0)))},
+        coords={"i": np.array([], dtype=np.int64)},
+    )
+    result = pb.summarize_draws(
+        data, sample_dims="draw", point=point, interval=interval
+    )
+    assert result.is_empty()
+    assert result.columns == ["variable", "i", *FIELDS]
+    assert result.schema["i"] == pl.Int64
+    assert result.schema["estimate"] == pl.Float64
