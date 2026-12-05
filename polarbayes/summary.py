@@ -92,12 +92,9 @@ def _value_expr(value):
 
 
 def _native_sample(value, skipna):
-    # Multiplication rejects strings and temporal values, while admitting
-    # Boolean draws. is_nan also rejects nonnumeric duration expressions.
-    numeric = value * pl.lit(1.0)
-    clean = numeric.filter(numeric.is_not_null() & ~numeric.is_nan()).cast(
-        pl.Float64
-    )
+    # Addition rejects strings and temporal values while admitting Boolean draws.
+    numeric = (value + pl.lit(0.0)).cast(pl.Float64)
+    clean = numeric.filter(numeric.is_not_null() & ~numeric.is_nan())
     valid = clean.len() > 0
     if not skipna:
         valid = valid & (clean.len() == value.len())
@@ -108,9 +105,14 @@ def _sample_array(values, skipna):
     """Remove missing values without promoting integer/Boolean draws to float."""
     if isinstance(values, pl.Series):
         if not (
-            values.dtype.is_numeric() or values.dtype in (pl.Boolean, pl.Null)
+            (values.dtype.is_integer() and values.dtype != pl.Int128)
+            or values.dtype.is_float()
+            or values.dtype in (pl.Boolean, pl.Null)
         ):
-            raise TypeError("summary values must be numeric or Boolean")
+            raise TypeError(
+                "summary values must use a NumPy-compatible integer, float, "
+                f"or Boolean dtype; got {values.dtype}"
+            )
         if not skipna and values.null_count():
             return None
         values = values.drop_nulls().to_numpy()
@@ -145,7 +147,8 @@ def point_summary(
         One of ``"mean"``, ``"median"`` (default), or ``"mode"``.
         Mode uses ArviZ's half-sample estimator for floating-point draws
         and the most frequent value for integer/Boolean draws. Discrete
-        frequency ties select the smallest value.
+        frequency ties select the smallest value. Mode requires a
+        NumPy-compatible dtype; Polars Int128 and Decimal are rejected.
     skipna
         Remove both nulls and NaNs if true. Otherwise any missing draw
         gives a null estimate. Empty samples always give null.
@@ -282,6 +285,8 @@ def interval_summary(
         disjoint highest-density region; ``"hdci"``: shortest contiguous
         interval. Quantiles use linear interpolation. Density methods use
         ArviZ's ``multimodal`` and ``nearest`` algorithms, respectively.
+        Density methods require a NumPy-compatible dtype; Polars Int128
+        and Decimal are rejected.
     prob
         Probability or nonempty sequence in (0, 1], in output order.
     skipna

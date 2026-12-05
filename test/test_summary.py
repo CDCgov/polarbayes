@@ -152,7 +152,19 @@ def test_hdi_disjoint_vs_contiguous_and_options():
 
 @pytest.mark.parametrize(
     "dtype",
-    [pl.Int32, pl.Int64, pl.UInt64, pl.Float32, pl.Float64, pl.Boolean],
+    [
+        pl.Int8,
+        pl.Int16,
+        pl.Int32,
+        pl.Int64,
+        pl.UInt8,
+        pl.UInt16,
+        pl.UInt32,
+        pl.UInt64,
+        pl.Float32,
+        pl.Float64,
+        pl.Boolean,
+    ],
 )
 @pytest.mark.parametrize("interval", ["hdi", "hdci"])
 def test_dtype_preserved_for_arviz(dtype, interval):
@@ -176,6 +188,36 @@ def test_dtype_preserved_for_arviz(dtype, interval):
     np.testing.assert_equal(
         result["estimate"], array_stats.mode(series.to_numpy())
     )
+
+
+@pytest.mark.parametrize(
+    "dtype", [pl.Int128, pl.Decimal(precision=10, scale=1)]
+)
+@pytest.mark.parametrize("values", [[0, 1, 1, 3], [None]])
+@pytest.mark.parametrize("skipna", [False, True])
+@pytest.mark.parametrize(
+    "summarize,options",
+    [
+        pytest.param(pb.point_summary, {"method": "mode"}, id="mode"),
+        pytest.param(pb.interval_summary, {"method": "hdi"}, id="hdi"),
+        pytest.param(pb.interval_summary, {"method": "hdci"}, id="hdci"),
+        pytest.param(pb.point_interval, {"point": "mode"}, id="mode-qi"),
+        pytest.param(pb.point_interval, {"interval": "hdi"}, id="median-hdi"),
+        pytest.param(
+            pb.point_interval, {"interval": "hdci"}, id="median-hdci"
+        ),
+    ],
+)
+def test_unsupported_arviz_dtypes_raise_type_error(
+    dtype, values, skipna, summarize, options
+):
+    frame = pl.DataFrame({"x": pl.Series(values, dtype=dtype)})
+    expr = summarize("x", skipna=skipna, **options)
+
+    with pytest.raises(TypeError, match="NumPy-compatible") as error:
+        frame.lazy().select(expr).collect()
+
+    assert str(dtype) in str(error.value)
 
 
 def test_mode_ties_and_dtype_semantics():
@@ -336,6 +378,17 @@ def test_nonnumeric_rejected(point, interval, values):
             point=point,
             interval=interval,
         )
+
+
+@pytest.mark.parametrize(
+    "dtype", [pl.Date, pl.Datetime("us"), pl.Duration("us")]
+)
+@pytest.mark.parametrize("method", POINTS)
+def test_point_summary_rejects_temporal_values(dtype, method):
+    frame = pl.DataFrame({"x": pl.Series([0, 1]).cast(dtype)})
+
+    with pytest.raises((TypeError, pl.exceptions.InvalidOperationError)):
+        frame.select(pb.point_summary("x", method=method))
 
 
 def test_names_and_input_validation():

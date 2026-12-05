@@ -107,6 +107,9 @@ requested probability.
 The supported points are `mean`, `median`, and `mode`. Mode uses ArviZ's
 half-sample estimator for floating-point draws. Integer and Boolean draws use
 the most frequent value, selecting the smallest value in a frequency tie.
+Mode, HDI, and HDCI require NumPy-compatible dtypes: Boolean, Float32/Float64,
+or signed/unsigned integers of 8–64 bits. Polars Int128 and Decimal raise
+`TypeError` for these methods; cast explicitly to a supported dtype.
 Floating-point storage always selects continuous estimators, even when all
 observations happen to be integer-valued. Integer and Boolean HDIs use discrete
 probabilities; floating-point HDIs use KDE. Mode and density intervals target
