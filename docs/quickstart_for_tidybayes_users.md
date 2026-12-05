@@ -67,6 +67,18 @@ For similar reasons, PolarBayes does not provide functionality equivalent to tid
 
 ArviZ performs [`recover_types()`](https://mjskay.github.io/tidybayes/reference/recover_types.html)-like operations when creating [`xarray.DataTree`][] objects from probabilistic programming language (PPL) MCMC output (examples: [from NumPyro](https://python.arviz.org/projects/base/en/latest/how_to/ConversionGuideNumPyro.html#converting-numpyro-objects-to-datatree), [from emcee](https://python.arviz.org/projects/base/en/stable/how_to/ConversionGuideEmcee.html)). The degree and sophistication of the dimension recovery depends on the source PPL and what metadata it provides. xarray also has functionality for doing [manual dimension annotation](https://docs.xarray.dev/en/stable/generated/xarray.Dataset.assign_coords.html).
 
+## Point and interval summaries
+
+Use `pb.summarize_draws(data, point="mean", interval="qi", prob=[0.5, 0.95])`
+to summarize ArviZ draws directly. For a gathered Polars frame, use
+`pb.summarize_frame(gathered, value="value", by=["variable", "school"])`.
+Grouping is explicit; omit `by` to summarize the entire value column.
+
+The parameters `point="mean"` and `interval="qi"` represent ggdist's `mean_qi()`;
+all combinations of `mean`, `median`, `mode` and `qi`, `ll`, `ul`, `hdi`, `hdci`
+are supported. See [Point and interval summaries](summaries.md) for the statistical
+definitions, dtype-dependent estimators, and composable Polars expressions.
+
 # Other resources
 
 ## polars for tidyverse users
